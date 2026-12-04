@@ -20,16 +20,16 @@ __lazy_modules__ = {
     "nox._resolver",
     "nox.sessions",
     "operator",
-    "re",
+    "unicodedata",
 }
 
 import ast
 import functools
 import itertools
 import operator
-import re
+import unicodedata
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from nox._decorators import Call, Func
 from nox._resolver import CycleError, lazy_stable_topo_sort
@@ -460,11 +460,15 @@ class KeywordLocals(Mapping[str, bool]):
     returns False.
     """
 
-    def __init__(self, keywords: Iterable[str]) -> None:
+    def __init__(
+        self, keywords: Iterable[str], aliases: Mapping[str, str] | None = None
+    ) -> None:
         self._keywords = frozenset(keywords)
+        self._aliases = aliases or {}
 
     def __getitem__(self, variable_name: str) -> bool:
-        return any(variable_name in keyword for keyword in self._keywords)
+        term = self._aliases.get(variable_name, variable_name)
+        return any(term in keyword for keyword in self._keywords)
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._keywords)
@@ -473,47 +477,66 @@ class KeywordLocals(Mapping[str, bool]):
         return len(self._keywords)
 
 
-def _compile_keyword_expression(expression: str) -> CodeType:
-    names: dict[str, str] = {}
+class _KeywordExpression(NamedTuple):
+    code: CodeType
+    aliases: Mapping[str, str]
 
-    def substitute(match: re.Match[str]) -> str:
-        term = match[0]
-        if term in {"and", "or", "not", "True", "False", "None"}:
-            return term
-        alias = f"_k{len(names)}"
-        names[alias] = term
-        return alias
 
-    # Let Python parse boolean precedence and grouping. Temporarily give each
-    # pytest-style keyword a valid identifier, even names like tests-3.12.
-    source = re.sub(r"[\w:+.\[\]\\/-]+", substitute, expression)
+def _is_keyword_character(char: str) -> bool:
+    return (
+        char.isalnum()
+        or char in r"_:+.[]\/-"
+        or unicodedata.category(char).startswith("M")
+    )
+
+
+def _compile_keyword_expression(expression: str) -> _KeywordExpression:
+    aliases: dict[str, str] = {}
+    parts: list[str] = []
+    # Give each pytest-style keyword a valid Python identifier.
+    for is_keyword, chars in itertools.groupby(expression, _is_keyword_character):
+        term = "".join(chars)
+        if is_keyword and term not in {"and", "or", "not", "True", "False", "None"}:
+            alias = f"_k{len(aliases)}"
+            aliases[alias] = term
+            term = alias
+        parts.append(term)
+
     try:
-        tree = ast.parse(source, mode="eval")
+        tree = ast.parse("".join(parts), mode="eval")
     except SyntaxError:
         pass
     else:
         for node in ast.walk(tree):
-            if isinstance(node, ast.Name) and node.id in names:
-                node.id = names[node.id]
-            elif (
-                isinstance(node, ast.Constant)
-                and (node.value is None or isinstance(node.value, bool))
-            ) or (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)):
+            if (
+                (isinstance(node, ast.Name) and node.id in aliases)
+                or (
+                    isinstance(node, ast.Constant)
+                    and (node.value is None or isinstance(node.value, bool))
+                )
+                or (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not))
+            ):
                 continue
-            elif isinstance(node, ast.expr) and not isinstance(node, ast.BoolOp):
+            if isinstance(node, ast.expr) and not isinstance(node, ast.BoolOp):
                 break
         else:
-            return compile(tree, "<string>", "eval")
+            return _KeywordExpression(compile(tree, "<string>", "eval"), aliases)
 
     # Preserve existing Python expressions such as comparisons and calls.
-    return compile(expression, "<string>", "eval")
+    return _KeywordExpression(compile(expression, "<string>", "eval"), {})
 
 
-def keyword_match(expression: str | CodeType, keywords: Iterable[str]) -> Any:
+def keyword_match(
+    expression: str | CodeType | _KeywordExpression, keywords: Iterable[str]
+) -> Any:
     """See if an expression matches the given set of keywords."""
     if isinstance(expression, str):
         expression = _compile_keyword_expression(expression)
-    return eval(expression, {}, KeywordLocals(keywords))  # noqa: S307
+    if isinstance(expression, _KeywordExpression):
+        code, aliases = expression
+    else:
+        code, aliases = expression, None
+    return eval(code, {}, KeywordLocals(keywords, aliases))  # noqa: S307
 
 
 def _null_session_func_(session: Session) -> None:

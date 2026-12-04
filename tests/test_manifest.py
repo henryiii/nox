@@ -238,6 +238,25 @@ def test_filter_by_keyword() -> None:
 
 
 @pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("cafe\u0301 and site:en", ["foo"]),
+        ("site:en or __debug__", ["foo", "debug"]),
+    ],
+)
+def test_filter_by_keyword_tags(expression: str, expected: list[str]) -> None:
+    sessions = create_mock_sessions()
+    sessions["foo"].tags = ["cafe\u0301", "site:en"]
+    sessions["bar"].tags = ["cafe"]
+    sessions["debug"] = mock.Mock(
+        spec=(), python=None, venv_backend=None, tags=["__debug__"]
+    )
+    manifest = Manifest(sessions, create_mock_config())
+    manifest.filter_by_keywords(expression)
+    assert [session.name for session in manifest] == expected
+
+
+@pytest.mark.parametrize(
     ("tags", "session_count"),
     [
         (["baz", "qux"], 2),
